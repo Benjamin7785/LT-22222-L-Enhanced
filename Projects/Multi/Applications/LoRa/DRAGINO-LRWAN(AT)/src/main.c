@@ -975,20 +975,61 @@ static void RxData(lora_AppData_t *AppData)
 					PPRINTF("Processing queued DI changes (DI1=%d, DI2=%d)\r\n", 
 					        di_queue.di1_changed, di_queue.di2_changed);
 					
-					use_queued_di_states = true;
+					// RELIABILITY IMPROVEMENT: Save queued states to local variables BEFORE clearing queue
+					// This allows re-queuing if radio is not ready
+					bool queue_has_di1 = di_queue.di1_changed;
+					bool queue_has_di2 = di_queue.di2_changed;
+					uint8_t saved_di1_state = di_queue.di1_state;
+					uint8_t saved_di2_state = di_queue.di2_state;
 					
-					if(di_queue.di1_changed)
-					{
-						exitflag1 = 1;
-						queued_di1_state = di_queue.di1_state;
-					}
-					if(di_queue.di2_changed)
-					{
-						exitflag2 = 1;
-						queued_di2_state = di_queue.di2_state;
-					}
+					di_queue_clear();  // Clear queue now (states saved in local variables)
 					
-					di_queue_clear();
+					// RELIABILITY IMPROVEMENT: Verify radio state before triggering TX
+					// Radio should be IDLE (set in test_OnRxDone line 1694), but verify for safety
+					radio_state_t current_state = radio_get_state();
+					if(current_state == RADIO_STATE_IDLE || current_state == RADIO_STATE_RX_ACTIVE)
+					{
+						// Radio is ready - set up for immediate transmission
+						use_queued_di_states = true;
+						
+						if(queue_has_di1)
+						{
+							exitflag1 = 1;
+							queued_di1_state = saved_di1_state;
+						}
+						if(queue_has_di2)
+						{
+							exitflag2 = 1;
+							queued_di2_state = saved_di2_state;
+						}
+						
+						// CRITICAL FIX: Trigger immediate transmission of queued changes
+						// Set flags to trigger TX in main loop
+						// Note: If RX_ACTIVE, main loop will stop RX before TX (line 528-532)
+						uplink_data_status = 1;
+						lora_wait_flags = 1;
+						
+						PPRINTF("Queued DI changes triggering immediate TX (uplink_data_status=1, radio_state=%d)\r\n", 
+						        current_state);
+					}
+					else
+					{
+						// Radio not ready - log warning and re-queue for next heartbeat
+						PPRINTF("WARNING: Radio not ready for TX (state=%d) - re-queuing DI changes\r\n", current_state);
+						// Re-queue the changes (they will be sent on next heartbeat if radio becomes ready)
+						if(queue_has_di1)
+						{
+							di_queue.di1_changed = true;
+							di_queue.di1_state = saved_di1_state;
+						}
+						if(queue_has_di2)
+						{
+							di_queue.di2_changed = true;
+							di_queue.di2_state = saved_di2_state;
+						}
+						di_queue.pending_transmission = true;
+						di_queue.change_time = get_system_tick_ms();
+					}
 				}
 			}
 			break;
@@ -1393,7 +1434,10 @@ static void send_exti(void)
 {
 	if(exitflag1==1)
 	{	
-	  if(sending_flag ==0)
+	  // CRITICAL FIX: Check both sending_flag AND lora_wait_flags
+	  // If we're waiting for ACK (lora_wait_flags=1), queue the DI change instead of sending immediately
+	  // This prevents sending during the RX/ACK phase when receiver is transmitting feedback
+	  if(sending_flag ==0 && lora_wait_flags == 0)
 		{	
 			if(group_mode==0)
 			{
@@ -1444,11 +1488,21 @@ static void send_exti(void)
 		}
 		else
 		{
-			// NEW CODE - Radio is busy (heartbeat TX/RX active), queue the DI1 change
+			// NEW CODE - Radio is busy OR waiting for ACK, queue the DI1 change
 			// CRITICAL: Only capture ONCE, not on every send_exti() call
+			// This handles both cases:
+			// 1. Radio is actively transmitting/receiving (sending_flag=1)
+			// 2. Waiting for ACK after TX complete (lora_wait_flags=1)
 			if(!di_queue.di1_changed)  // Only if not already queued
 			{
-				PPRINTF("Radio busy during DI1 change - queuing state (sending_flag=%d)\r\n", sending_flag);
+				if(sending_flag == 1)
+				{
+					PPRINTF("Radio busy during DI1 change - queuing state (sending_flag=%d)\r\n", sending_flag);
+				}
+				else if(lora_wait_flags == 1)
+				{
+					PPRINTF("Waiting for ACK during DI1 change - queuing state (lora_wait_flags=%d)\r\n", lora_wait_flags);
+				}
 				di_queue_capture_state(1);
 				PPRINTF_VERBOSE("DI1 queued\r\n");
 			}
@@ -1546,7 +1600,10 @@ static void send_exti(void)
 		}
 		else
 		{
-			if(sending_flag ==0)
+			// CRITICAL FIX: Check both sending_flag AND lora_wait_flags
+			// If we're waiting for ACK (lora_wait_flags=1), queue the DI change instead of sending immediately
+			// This prevents sending during the RX/ACK phase when receiver is transmitting feedback
+			if(sending_flag ==0 && lora_wait_flags == 0)
 			{	
 				if(group_mode==0)
 				{
@@ -1597,11 +1654,21 @@ static void send_exti(void)
 			}
 			else
 			{
-				// NEW CODE - Radio is busy (heartbeat TX/RX active), queue the DI2 change
+				// NEW CODE - Radio is busy OR waiting for ACK, queue the DI2 change
 				// CRITICAL: Only capture ONCE, not on every send_exti() call
+				// This handles both cases:
+				// 1. Radio is actively transmitting/receiving (sending_flag=1)
+				// 2. Waiting for ACK after TX complete (lora_wait_flags=1)
 				if(!di_queue.di2_changed)  // Only if not already queued
 				{
-					PPRINTF("Radio busy during DI2 change - queuing state (sending_flag=%d)\r\n", sending_flag);
+					if(sending_flag == 1)
+					{
+						PPRINTF("Radio busy during DI2 change - queuing state (sending_flag=%d)\r\n", sending_flag);
+					}
+					else if(lora_wait_flags == 1)
+					{
+						PPRINTF("Waiting for ACK during DI2 change - queuing state (lora_wait_flags=%d)\r\n", lora_wait_flags);
+					}
 					di_queue_capture_state(2);
 					PPRINTF_VERBOSE("DI2 queued\r\n");
 				}
@@ -1657,6 +1724,29 @@ static void test_OnTxDone( void )
         // Queue is only processed on TRANSMITTER side after receiving feedback (in RxData case 0x00)
     }
     
+    // CRITICAL FIX: For transmitter, set lora_wait_flags and start AckTimer after TX completes
+    // This ensures we wait for ACK before allowing new DI changes to be sent immediately
+    // This applies to both heartbeats and DI-triggered transmissions
+    // NOTE: For DI-triggered transmissions, lora_wait_flags and AckTimer are already set in send_exti()
+    //       But we set them here too to ensure they're always set (for heartbeats and as a safety net)
+    if(APP_TX_DUTYCYCLE > 0 && uplink_data_status == 0)
+    {
+        // Transmitter mode: We just sent a packet (heartbeat or DI change), need to wait for ACK
+        // Set lora_wait_flags=1 and start AckTimer to indicate we're waiting for ACK
+        // If already set (from send_exti), this just ensures it's set (no harm in setting twice)
+        lora_wait_flags = 1;
+        
+        // Start ACK timer (same timeout as in send_exti)
+        // If timer already running (from send_exti), this will restart it (which is fine - resets timeout)
+        if(group_mode_id==0)
+            TimerSetValue( &AckTimer,  6000 );
+        else
+            TimerSetValue( &AckTimer,  30000 );
+        TimerStart( &AckTimer );
+        
+        PPRINTF_VERBOSE("TX complete, waiting for ACK (lora_wait_flags=1)\r\n");
+    }
+    
     // CRITICAL FIX: Always go back to RX mode after TX (to receive feedback or next packet)
     // Only skip if there's queued TX from DI queue
     if(uplink_data_status == 0)
@@ -1681,13 +1771,53 @@ static void test_OnRxDone( uint8_t *payload, uint16_t size, int16_t rssi, int8_t
 	// NEW CODE - Reset watchdog on any received packet
 	watchdog_receive_ping();
 	
-	// IMPROVED: If feedback is pending, cancel it and process new packet (more recent state)
-	if(accept_flag == 1 || uplink_data_status == 1)
+	// RACE CONDITION FIX: Only clear flags if safe to do so
+	// accept_flag == 1: Receiver feedback pending - safe to clear (new packet supersedes old feedback)
+	// uplink_data_status == 1: Check context before clearing:
+	//   - If receiver (APP_TX_DUTYCYCLE == 0): Safe to clear (old feedback superseded)
+	//   - If transmitter: Only clear if TX is not active (pending TX can be superseded, active TX cannot)
+	// CRITICAL: Don't clear uplink_data_status here if it might be set by queue processing in RxData()
+	// Queue processing happens AFTER this check, so we need to preserve any existing flag
+	// and let queue processing set it if needed
+	if(accept_flag == 1)
 	{
-		PPRINTF("RX: Superseding old feedback with new packet (state updated)\r\n");
+		PPRINTF("RX: Cancelling pending feedback (new packet received)\r\n");
 		accept_flag = 0;
-		uplink_data_status = 0;
-		// Continue to process the new packet with updated state
+	}
+	
+	// For uplink_data_status, only clear if it was set for a pending TX that's now superseded
+	// BUT: Don't clear if it might be needed for queue processing (queue processing sets it AFTER RxData())
+	// Only clear if TX is actually in progress and we're superseding it
+	if(uplink_data_status == 1)
+	{
+		radio_state_t current_state = radio_get_state();
+		
+		// CRITICAL: Never clear if TX is already active (would lose in-progress transmission)
+		if(current_state == RADIO_STATE_TX_ACTIVE)
+		{
+			PPRINTF("RX: TX already active, preserving uplink_data_status (state=%d)\r\n", current_state);
+			// Don't clear - TX is in progress
+		}
+		// CRITICAL FIX: Don't clear if radio is IDLE - queue processing might set it
+		// Only clear if it's a receiver feedback or TX is preparing (about to start)
+		else if(APP_TX_DUTYCYCLE == 0)
+		{
+			// Receiver mode: Old feedback superseded by new packet
+			PPRINTF("RX: Superseding pending feedback (receiver, state=%d)\r\n", current_state);
+			uplink_data_status = 0;
+		}
+		else if(current_state == RADIO_STATE_TX_PREPARING)
+		{
+			// TX_PREPARING state - TX is about to start, preserve the flag
+			PPRINTF("RX: TX preparing, preserving uplink_data_status (state=%d)\r\n", current_state);
+		}
+		// For transmitter in IDLE state: Preserve flag - queue processing will set it if needed
+		// If it was set before, it's for a pending TX that should be preserved
+		else
+		{
+			// Transmitter in IDLE: Preserve flag - queue processing will handle it
+			PPRINTF("RX: Preserving uplink_data_status for queue processing (transmitter, state=%d)\r\n", current_state);
+		}
 	}
 	
 	// NEW CODE - Transition from RX_ACTIVE to IDLE after packet received
@@ -1726,10 +1856,19 @@ static void test_OnRxDone( uint8_t *payload, uint16_t size, int16_t rssi, int8_t
 		data_check_flag=1;
 	}
 	
-	// NEW CODE - After processing RX, continue listening (unless feedback needs to be sent)
+	// NEW CODE - After processing RX, continue listening (unless feedback needs to be sent or queued TX pending)
+	// CRITICAL FIX: Check uplink_data_status AFTER RxData() has processed the queue
+	// Queue processing in RxData() may have set uplink_data_status=1 for immediate TX
+	// If so, don't restart RX - let main loop handle the TX
 	if(accept_flag == 0 && uplink_data_status == 0)
 	{
 		rx_waiting_flag=1;  // Go back to RX mode
+	}
+	else if(uplink_data_status == 1)
+	{
+		// Queue processing set uplink_data_status=1 for immediate TX
+		// Don't restart RX - main loop will process the TX
+		PPRINTF("RX: Queued TX pending, skipping RX restart\r\n");
 	}
 }
 
@@ -2525,6 +2664,21 @@ static void watchdog_reset(void)
             DO1_flag = 0;
             PPRINTF("TX: DO1 indicator OFF - receiver responding\r\n");
             
+            // IMPROVEMENT: Restart AckTimer when link is restored
+            // This ensures we properly wait for ACK on the next transmission
+            // (lora_wait_flags should already be 1 from previous TX, but ensure AckTimer is ready)
+            if(lora_wait_flags == 1)
+            {
+                // Link restored, but we might still be waiting for ACK from a previous TX
+                // Restart the timer to give it another chance
+                if(group_mode_id==0)
+                    TimerSetValue( &AckTimer,  6000 );
+                else
+                    TimerSetValue( &AckTimer,  30000 );
+                TimerStart( &AckTimer );
+                PPRINTF_VERBOSE("Link restored: Restarted AckTimer\r\n");
+            }
+            
             // RO outputs will be updated by feedback packet (DO outputs are local/independent)
         }
         else
@@ -2552,6 +2706,12 @@ static void watchdog_trigger_safe_state(void)
         // Receiver is not responding to heartbeats
         // Visual indicator: DO1 = HIGH (link lost)
         PPRINTF("TX: No ACK from receiver - Setting DO1=HIGH (link lost indicator)\r\n");
+        
+        // IMPROVEMENT: Stop AckTimer when link is lost to prevent unnecessary retransmission attempts
+        // The watchdog has already detected link loss, so retransmissions won't help
+        TimerStop( &AckTimer );
+        ack_send_num = 0;
+        // Keep lora_wait_flags=1 to continue queuing DI changes (they'll be sent when link is restored)
         
         HAL_GPIO_WritePin(GPIOA, GPIO_PIN_12, GPIO_PIN_SET);  // DO1 = HIGH
         DO1_flag = 1;
